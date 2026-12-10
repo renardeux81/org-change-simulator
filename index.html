@@ -227,6 +227,7 @@ table.cmp tr.cur td,table.cmp tr.cur th{background:rgba(76,110,245,.1)}
   <div class="sp"></div>
   <div class="grp">
     <button class="btn" data-act="togglelog" id="b-log">발령 기록</button>
+    <button class="btn pri" data-act="share" style="padding:6px 12px;font-size:13px">저장·공유</button>
     <button class="btn" data-act="notice">발령 공문</button>
     <button class="btn" data-act="csv">CSV 복사</button>
     <button class="btn" data-act="sound" id="b-sound"></button>
@@ -309,16 +310,86 @@ const cur=()=>S.pl[S.sc];
 
 /* ====================== 저장 / 되돌리기 ====================== */
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}}
-function load(){
-  try{
-    const d=JSON.parse(localStorage.getItem(KEY)||'null');
-    if(d&&Array.isArray(d.orgs)&&d.orgs.some(o=>o.id==='root')&&Array.isArray(d.people)&&d.pl&&ALL.every(k=>d.pl[k])){
-      if(!SCS.includes(d.sc))d.sc='s1';
-      d.collapsed=d.collapsed||{};if(d.distOpen===undefined)d.distOpen=true;
-      return d;
-    }
-  }catch(e){}
+function normalize(d){
+  if(d&&Array.isArray(d.orgs)&&d.orgs.some(o=>o.id==='root')&&Array.isArray(d.people)&&d.pl&&ALL.every(k=>d.pl[k]&&typeof d.pl[k]==='object')){
+    if(!SCS.includes(d.sc))d.sc='s1';
+    d.collapsed=d.collapsed||{};if(d.distOpen===undefined)d.distOpen=true;
+    if(d.sound===undefined)d.sound=true;
+    return d;
+  }
   return null;
+}
+function load(){
+  try{return normalize(JSON.parse(localStorage.getItem(KEY)||'null'));}catch(e){}
+  return null;
+}
+/* ===== 저장해서 공유하기 (서버 없이: 링크 / 파일) ===== */
+const shareData=()=>({v:1,orgs:S.orgs,people:S.people,pl:S.pl,sc:S.sc,collapsed:S.collapsed});
+function b64u(u8){let s='';for(let i=0;i<u8.length;i+=0x8000)s+=String.fromCharCode.apply(null,u8.subarray(i,i+0x8000));return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function unb64u(t){t=t.replace(/-/g,'+').replace(/_/g,'/');while(t.length%4)t+='=';const s=atob(t),u=new Uint8Array(s.length);for(let i=0;i<s.length;i++)u[i]=s.charCodeAt(i);return u;}
+async function pack(obj){
+  const raw=new TextEncoder().encode(JSON.stringify(obj));
+  if(window.CompressionStream){
+    try{const out=new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate-raw')));return 'z.'+b64u(new Uint8Array(await out.arrayBuffer()));}catch(e){}
+  }
+  return 'r.'+b64u(raw);
+}
+async function unpack(str){
+  let u=unb64u(str.slice(2));
+  if(str[0]==='z')u=new Uint8Array(await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+  return JSON.parse(new TextDecoder().decode(u));
+}
+async function shareLink(){return location.origin.replace('null','file://')+location.pathname+'#s='+await pack(shareData());}
+function applyShared(d,label){
+  const n=normalize(d);
+  if(!n){toast('불러올 수 없는 파일이에요');return;}
+  confirmModal('공유받은 안 불러오기',`${esc(label)}의 조직 ${n.orgs.length}개 · 인원 ${n.people.length}명을 불러올까요?<br><span class="hint">현재 작업은 바뀌지만 Ctrl+Z로 되돌릴 수 있어요.</span>`,'불러오기',()=>{
+    commit();S.orgs=n.orgs;S.people=n.people;S.pl=n.pl;S.sc=n.sc;S.collapsed=n.collapsed;sel=null;
+    changed();toast('공유받은 안을 불러왔어요');
+  });
+}
+async function openFromHash(){
+  const m=location.hash.match(/^#s=(.+)$/);if(!m)return;
+  try{const d=await unpack(m[1]);history.replaceState(null,'',location.pathname+location.search);applyShared(d,'공유 링크');}
+  catch(e){toast('공유 링크를 읽지 못했어요 (링크가 잘렸을 수 있어요)');}
+}
+async function openShare(){
+  const link=await shareLink(),long=link.length>6000;
+  const canShare=!!navigator.share;
+  openModal({title:'저장해서 공유하기',wide:true,body:`
+    <p class="hint" style="margin-top:0"><b>모든 안(1·2·3안)과 조직·명단</b>이 함께 전달돼요. 서버를 거치지 않고 링크나 파일에만 담깁니다.</p>
+    <label class="hint" style="display:block">공유 링크
+      <input type="text" id="s-link" readonly value="${esc(link)}"></label>
+    ${long?'<p class="hint" style="color:var(--warn)">내용이 많아 링크가 길어요. 메신저에서 잘릴 수 있으니 파일로 저장해 보내는 걸 권장해요.</p>':''}
+    <p class="hint">⚠ 링크나 파일을 가진 사람은 명단을 볼 수 있어요. 인사 정보는 필요한 사람에게만 보내세요.</p>
+    <div class="grp" style="margin-top:8px">
+      ${canShare?'<button class="btn pri" id="s-native" type="button">공유하기</button>':''}
+      <button class="btn${canShare?'':' pri'}" id="s-copy" type="button">링크 복사</button>
+      <button class="btn" id="s-save" type="button">파일로 저장 (.json)</button>
+      <button class="btn" id="s-load" type="button">파일 불러오기</button>
+      <input type="file" id="s-file" accept=".json,application/json" hidden>
+    </div>`,
+    actions:[{label:'닫기'}],
+    onOpen:m=>{
+      $('#s-link',m).onfocus=e=>e.target.select();
+      $('#s-copy',m).onclick=async()=>toast(await copyText(link)?'링크를 복사했어요':'복사에 실패했어요. 링크를 직접 선택해 주세요');
+      const nb=$('#s-native',m);
+      if(nb)nb.onclick=()=>navigator.share({title:'조직개편 시뮬레이터',text:'조직개편안을 공유합니다',url:link}).catch(()=>{});
+      $('#s-save',m).onclick=()=>{
+        const d=new Date(),ymd=`${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+        const a=document.createElement('a');
+        a.href=URL.createObjectURL(new Blob([JSON.stringify(shareData(),null,1)],{type:'application/json'}));
+        a.download=`조직개편_${ymd}.json`;document.body.appendChild(a);a.click();
+        setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1000);toast('파일로 저장했어요');
+      };
+      $('#s-load',m).onclick=()=>$('#s-file',m).click();
+      $('#s-file',m).onchange=e=>{
+        const f=e.target.files[0];if(!f)return;
+        const r=new FileReader();
+        r.onload=()=>{let d=null;try{d=JSON.parse(r.result);}catch(_){}closeModal();applyShared(d,f.name);};
+        r.readAsText(f);
+      };
+    }});
 }
 const snap=()=>JSON.stringify({orgs:S.orgs,people:S.people,pl:S.pl});
 function commit(){undoS.push(snap());if(undoS.length>100)undoS.shift();redoS=[];}
@@ -807,7 +878,7 @@ const ACTS={
     });
   },
   fold(t){S.collapsed[t.dataset.id]=!S.collapsed[t.dataset.id];changed();},
-  notice:openNotice,
+  notice:openNotice,share:openShare,
   desel(){sel=null;changed();},
   delperson(){
     const p=person(sel);if(!p)return;
@@ -949,6 +1020,8 @@ $('#rf').innerHTML='<option value="">직급 전체</option>'+[...RANK_ORDER,'기
 S=load();
 if(!S)loadSample();
 render();
+openFromHash();
+addEventListener('hashchange',openFromHash);
 </script>
 </body>
 </html>
